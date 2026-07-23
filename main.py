@@ -51,20 +51,49 @@ for file in os.listdir(DATA_FOLDER):
 
 print(f"Total documents loaded: {len(all_docs)}")
 
+# # =====================================================
+# # SPLIT DOCUMENTS
+# # =====================================================
+
+# splitter = RecursiveCharacterTextSplitter(
+#     chunk_size=500,
+#     chunk_overlap=50,
+#     separators=["\n\n\d+\.", "\n\n", "\n", " "],  # try to break on numbered sections first
+# )
+
+# docs = splitter.split_documents(all_docs)
+
+# print(f"Total chunks created: {len(docs)}")
 # =====================================================
-# SPLIT DOCUMENTS
+# SPLIT DOCUMENTS (split by numbered section headers)
 # =====================================================
 
-splitter = RecursiveCharacterTextSplitter(
-    chunk_size=500,
-    chunk_overlap=50,
-    separators=["\n\n\d+\.", "\n\n", "\n", " "],  # try to break on numbered sections first
-)
+import re
+from langchain_core.documents import Document
 
-docs = splitter.split_documents(all_docs)
+section_header_re = re.compile(r'\n(?=\d+\.\s[A-Z])')
+
+docs = []
+for page_doc in all_docs:
+    parts = section_header_re.split(page_doc.page_content)
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        part = re.split(r'\nDisclaimer\b', part)[0].strip()  # drop trailing disclaimer text
+        docs.append(Document(page_content=part, metadata=page_doc.metadata))
+
+# secondary pass: only split further if a section genuinely runs long
+long_splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
+final_docs = []
+for d in docs:
+    if len(d.page_content) > 600:
+        final_docs.extend(long_splitter.split_documents([d]))
+    else:
+        final_docs.append(d)
+docs = final_docs
 
 print(f"Total chunks created: {len(docs)}")
-
 # =====================================================
 # OLLAMA EMBEDDINGS (FULLY LOCAL)
 # =====================================================
@@ -82,7 +111,9 @@ print("Embeddings ready")
 
 vectorstore = FAISS.from_documents(
     docs,
-    embeddings
+    embeddings,
+    distance_strategy="COSINE",
+    normalize_L2=True,
 )
 
 # retriever = vectorstore.as_retriever(
@@ -90,7 +121,7 @@ vectorstore = FAISS.from_documents(
 # )
 retriever = vectorstore.as_retriever(
      search_type="similarity_score_threshold",
-    search_kwargs={"k": 3, "score_threshold": 0.5}
+    search_kwargs={"k": 3, "score_threshold": 0.35}
 )
 print("FAISS index ready!")
 
@@ -100,7 +131,7 @@ print("FAISS index ready!")
 
 llm = ChatOllama(
     #model="llama3.2",
-    model="llama3.2:1b",
+    model="llama3.1:8b",
     temperature=0,
     num_predict=256,   # cap output tokens
     num_ctx=2048,       # don't over-allocate context
@@ -158,6 +189,14 @@ def chat(req: ChatRequest):
         # ---------------------------------------------
 
         relevant_docs = retriever.invoke(question)
+
+        if not relevant_docs:
+            return {
+                "success": True,
+                "question": question,
+                "reply": "I could not find this information in the HR documents.",
+                "sources": []
+            }
 
         # ---------------------------------------------
         # BUILD CONTEXT
