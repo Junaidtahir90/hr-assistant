@@ -10,8 +10,26 @@ from langchain_ollama import ChatOllama
 from langchain_ollama import OllamaEmbeddings
 
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.documents import Document
 
+from typing import Optional
 import os
+import re
+
+
+# =====================================================
+# RESPONSE MODELS
+# =====================================================
+
+class PolicyResult(BaseModel):
+    content: str
+    score: float
+    source: Optional[str] = None
+    page: int = 0
+
+class ChatRequest(BaseModel):
+    message: str
+
 
 # =====================================================
 # FASTAPI INIT
@@ -26,6 +44,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 # =====================================================
 # LOAD DOCUMENTS
@@ -43,7 +62,9 @@ for file in os.listdir(DATA_FOLDER):
 
         print(f"Reading: {file}")
 
-        loader = PyPDFLoader(f"{DATA_FOLDER}/{file}")
+        loader = PyPDFLoader(
+            f"{DATA_FOLDER}/{file}"
+        )
 
         documents = loader.load()
 
@@ -51,59 +72,84 @@ for file in os.listdir(DATA_FOLDER):
 
 print(f"Total documents loaded: {len(all_docs)}")
 
-# # =====================================================
-# # SPLIT DOCUMENTS
-# # =====================================================
 
-# splitter = RecursiveCharacterTextSplitter(
-#     chunk_size=500,
-#     chunk_overlap=50,
-#     separators=["\n\n\d+\.", "\n\n", "\n", " "],  # try to break on numbered sections first
-# )
-
-# docs = splitter.split_documents(all_docs)
-
-# print(f"Total chunks created: {len(docs)}")
 # =====================================================
-# SPLIT DOCUMENTS (split by numbered section headers)
+# SPLIT DOCUMENTS
 # =====================================================
 
-import re
-from langchain_core.documents import Document
-
-section_header_re = re.compile(r'\n(?=\d+\.\s[A-Z])')
+section_header_re = re.compile(
+    r'\n(?=\d+\.\s[A-Z])'
+)
 
 docs = []
+
 for page_doc in all_docs:
-    parts = section_header_re.split(page_doc.page_content)
+
+    parts = section_header_re.split(
+        page_doc.page_content
+    )
+
     for part in parts:
+
         part = part.strip()
+
         if not part:
             continue
-        part = re.split(r'\nDisclaimer\b', part)[0].strip()  # drop trailing disclaimer text
-        docs.append(Document(page_content=part, metadata=page_doc.metadata))
 
-# secondary pass: only split further if a section genuinely runs long
-long_splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
+        # Drop trailing disclaimer text
+        part = re.split(
+            r'\nDisclaimer\b',
+            part
+        )[0].strip()
+
+        docs.append(
+            Document(
+                page_content=part,
+                metadata=page_doc.metadata
+            )
+        )
+
+
+# =====================================================
+# SECONDARY PASS
+# Only split if section genuinely runs long
+# =====================================================
+
+long_splitter = RecursiveCharacterTextSplitter(
+    chunk_size=500,
+    chunk_overlap=50
+)
+
 final_docs = []
+
 for d in docs:
+
     if len(d.page_content) > 600:
-        final_docs.extend(long_splitter.split_documents([d]))
+
+        final_docs.extend(
+            long_splitter.split_documents([d])
+        )
+
     else:
+
         final_docs.append(d)
+
+
 docs = final_docs
 
 print(f"Total chunks created: {len(docs)}")
+
+
 # =====================================================
-# OLLAMA EMBEDDINGS (FULLY LOCAL)
+# OLLAMA EMBEDDINGS
 # =====================================================
 
 embeddings = OllamaEmbeddings(
-    # model="llama3"
-     model="nomic-embed-text"
+    model="nomic-embed-text"
 )
 
 print("Embeddings ready")
+
 
 # =====================================================
 # CREATE FAISS VECTOR DB
@@ -113,31 +159,24 @@ vectorstore = FAISS.from_documents(
     docs,
     embeddings,
     distance_strategy="COSINE",
-    normalize_L2=True,
 )
 
-# retriever = vectorstore.as_retriever(
-#     search_kwargs={"k": 6}
-# )
-retriever = vectorstore.as_retriever(
-     search_type="similarity_score_threshold",
-    search_kwargs={"k": 3, "score_threshold": 0.35}
-)
 print("FAISS index ready!")
+
 
 # =====================================================
 # LOAD OLLAMA MODEL
 # =====================================================
 
 llm = ChatOllama(
-    #model="llama3.2",
     model="llama3.1:8b",
     temperature=0,
-    num_predict=256,   # cap output tokens
-    num_ctx=2048,       # don't over-allocate context
+    num_predict=256,
+    num_ctx=2048,
 )
 
 print("LLM ready!")
+
 
 # =====================================================
 # PROMPT TEMPLATE
@@ -166,12 +205,6 @@ Question:
 Answer:
 """)
 
-# =====================================================
-# REQUEST MODEL
-# =====================================================
-
-class ChatRequest(BaseModel):
-    message: str
 
 # =====================================================
 # CHAT ENDPOINT
@@ -185,26 +218,93 @@ def chat(req: ChatRequest):
         question = req.message
 
         # ---------------------------------------------
-        # SEARCH RELEVANT DOCUMENTS
+        # SEARCH RELEVANT DOCUMENTS WITH SCORES
         # ---------------------------------------------
 
-        relevant_docs = retriever.invoke(question)
+        scored_docs = (
+            vectorstore.similarity_search_with_relevance_scores(
+                question,
+                k=3
+            )
+        )
 
-        if not relevant_docs:
+
+        # ---------------------------------------------
+        # RETRIEVAL DEBUG
+        # ---------------------------------------------
+
+        print("\n========== RETRIEVAL DEBUG ==========")
+
+        if not scored_docs:
+
+            print("No documents retrieved.")
+
+        else:
+
+            for doc, score in scored_docs:
+
+                print(
+                    f"Score: {score:.4f}"
+                )
+
+                print(
+                    f"Source: "
+                    f"{doc.metadata.get('source')}"
+                )
+
+                print(
+                    f"Page: "
+                    f"{doc.metadata.get('page', 0)}"
+                )
+
+                print(
+                    f"Content: "
+                    f"{doc.page_content[:300]}"
+                )
+
+                print("-------------------------------------")
+
+        print("=====================================\n")
+
+
+        # ---------------------------------------------
+        # NO RESULTS
+        # ---------------------------------------------
+
+        if not scored_docs:
+
             return {
                 "success": True,
                 "question": question,
-                "reply": "I could not find this information in the HR documents.",
+                "reply": (
+                    "I could not find this information "
+                    "in the HR documents."
+                ),
                 "sources": []
             }
+
+
+        # ---------------------------------------------
+        # EXTRACT DOCUMENTS
+        # ---------------------------------------------
+
+        relevant_docs = [
+            doc
+            for doc, score in scored_docs
+        ]
+
 
         # ---------------------------------------------
         # BUILD CONTEXT
         # ---------------------------------------------
 
         context = "\n\n".join(
-            [doc.page_content for doc in relevant_docs]
+            [
+                doc.page_content
+                for doc in relevant_docs
+            ]
         )
+
 
         # ---------------------------------------------
         # CREATE FINAL PROMPT
@@ -215,11 +315,47 @@ def chat(req: ChatRequest):
             question=question
         )
 
+
         # ---------------------------------------------
         # ASK OLLAMA
         # ---------------------------------------------
 
-        response = llm.invoke(final_prompt)
+        response = llm.invoke(
+            final_prompt
+        )
+
+
+        # ---------------------------------------------
+        # BUILD STRUCTURED SOURCES
+        # ---------------------------------------------
+
+        sources = []
+
+        for doc, score in scored_docs:
+
+            source_file = doc.metadata.get(
+                "source",
+                None
+            )
+
+            if source_file:
+
+                source_file = os.path.basename(
+                    source_file
+                )
+
+
+            sources.append(
+                PolicyResult(
+                    content=doc.page_content,
+                    score=round(
+                        float(score),
+                        4
+                    ),
+                    source=source_file
+                )
+            )
+
 
         # ---------------------------------------------
         # RETURN RESPONSE
@@ -231,11 +367,20 @@ def chat(req: ChatRequest):
             "reply": response.content,
             "sources": [
                 {
-                    "page": doc.metadata.get("page", 0)
+                    **source.model_dump(),
+                    "page": doc.metadata.get(
+                        "page",
+                        0
+                    )
                 }
-                for doc in relevant_docs
+                for source, (doc, score)
+                in zip(
+                    sources,
+                    scored_docs
+                )
             ]
         }
+
 
     except Exception as ex:
 
