@@ -15,6 +15,22 @@ from langchain_core.documents import Document
 from typing import Optional
 import os
 import re
+import json
+
+
+# =====================================================
+# CONFIGURATION
+# =====================================================
+
+DATA_FOLDER = "data"
+
+EMBEDDING_MODEL = "nomic-embed-text"
+LLM_MODEL = "llama3.1:8b"
+
+TOP_K_PER_QUERY = 5
+MIN_RELEVANCE_SCORE = 0.20
+TOP_RESULTS_PER_QUERY = 1
+MAX_CONTEXT_DOCUMENTS = 6
 
 
 # =====================================================
@@ -27,6 +43,7 @@ class PolicyResult(BaseModel):
     source: Optional[str] = None
     page: int = 0
 
+
 class ChatRequest(BaseModel):
     message: str
 
@@ -36,6 +53,7 @@ class ChatRequest(BaseModel):
 # =====================================================
 
 app = FastAPI()
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -54,34 +72,50 @@ print("Loading HR documents...")
 
 all_docs = []
 
-DATA_FOLDER = "data"
+
+if not os.path.exists(DATA_FOLDER):
+
+    raise FileNotFoundError(
+        f"Data folder not found: {DATA_FOLDER}"
+    )
+
 
 for file in os.listdir(DATA_FOLDER):
 
-    if file.endswith(".pdf"):
+    if file.lower().endswith(".pdf"):
 
         print(f"Reading: {file}")
 
+        file_path = os.path.join(
+            DATA_FOLDER,
+            file
+        )
+
         loader = PyPDFLoader(
-            f"{DATA_FOLDER}/{file}"
+            file_path
         )
 
         documents = loader.load()
 
         all_docs.extend(documents)
 
-print(f"Total documents loaded: {len(all_docs)}")
+
+print(
+    f"Total documents loaded: {len(all_docs)}"
+)
 
 
 # =====================================================
-# SPLIT DOCUMENTS
+# SPLIT DOCUMENTS BY POLICY SECTION
 # =====================================================
 
 section_header_re = re.compile(
-    r'\n(?=\d+\.\s[A-Z])'
+    r"\n(?=\d+\.\s[A-Z])"
 )
 
+
 docs = []
+
 
 for page_doc in all_docs:
 
@@ -96,11 +130,18 @@ for page_doc in all_docs:
         if not part:
             continue
 
-        # Drop trailing disclaimer text
+        # -------------------------------------------------
+        # Remove disclaimer
+        # -------------------------------------------------
+
         part = re.split(
-            r'\nDisclaimer\b',
-            part
+            r"\nDisclaimer\b",
+            part,
+            flags=re.IGNORECASE
         )[0].strip()
+
+        if not part:
+            continue
 
         docs.append(
             Document(
@@ -111,8 +152,7 @@ for page_doc in all_docs:
 
 
 # =====================================================
-# SECONDARY PASS
-# Only split if section genuinely runs long
+# SECONDARY CHUNKING
 # =====================================================
 
 long_splitter = RecursiveCharacterTextSplitter(
@@ -120,15 +160,19 @@ long_splitter = RecursiveCharacterTextSplitter(
     chunk_overlap=50
 )
 
+
 final_docs = []
+
 
 for d in docs:
 
     if len(d.page_content) > 600:
 
-        final_docs.extend(
-            long_splitter.split_documents([d])
+        chunks = long_splitter.split_documents(
+            [d]
         )
+
+        final_docs.extend(chunks)
 
     else:
 
@@ -137,16 +181,25 @@ for d in docs:
 
 docs = final_docs
 
-print(f"Total chunks created: {len(docs)}")
+
+print(
+    f"Total chunks created: {len(docs)}"
+)
 
 
 # =====================================================
 # OLLAMA EMBEDDINGS
 # =====================================================
 
-embeddings = OllamaEmbeddings(
-    model="nomic-embed-text"
+print(
+    f"Loading embedding model: {EMBEDDING_MODEL}"
 )
+
+
+embeddings = OllamaEmbeddings(
+    model=EMBEDDING_MODEL
+)
+
 
 print("Embeddings ready")
 
@@ -155,11 +208,15 @@ print("Embeddings ready")
 # CREATE FAISS VECTOR DB
 # =====================================================
 
+print("Creating FAISS index...")
+
+
 vectorstore = FAISS.from_documents(
     docs,
     embeddings,
     distance_strategy="COSINE",
 )
+
 
 print("FAISS index ready!")
 
@@ -168,42 +225,576 @@ print("FAISS index ready!")
 # LOAD OLLAMA MODEL
 # =====================================================
 
+print(
+    f"Loading LLM: {LLM_MODEL}"
+)
+
+
 llm = ChatOllama(
-    model="llama3.1:8b",
+    model=LLM_MODEL,
     temperature=0,
     num_predict=256,
     num_ctx=2048,
 )
 
+
 print("LLM ready!")
 
 
 # =====================================================
-# PROMPT TEMPLATE
+# QUERY DECOMPOSITION PROMPT
 # =====================================================
 
-prompt = ChatPromptTemplate.from_template("""
-You are an HR assistant.
+decomposition_prompt = ChatPromptTemplate.from_template(
+    """
+You are a query decomposition system for an HR document
+search engine.
 
-Answer ONLY using the provided HR policy context.
+Your job is ONLY to determine whether the user's question
+contains multiple distinct information needs.
 
-Only include information that directly answers the question.
-Do NOT include unrelated policy sections, even if they appear in the context below.
-If the context contains multiple sections but only one is relevant to the question, use only that one and ignore the rest.
+If the question contains multiple distinct topics:
 
-If the answer spans multiple sections that are ALL directly relevant to the question, combine them into a single complete answer. Do not omit bullet points from the relevant section(s).
+- Split them into independent search queries.
+- Each query must represent exactly one information need.
+- Make each query self-contained.
+- Preserve the user's terminology.
+- Add "policy" when appropriate.
+- Do not answer the question.
+- Do not invent topics.
+- Do not add information that is not implied by the question.
 
-If the information is not present in the context, respond exactly:
-"I could not find this information in the HR documents."
+If the question contains only one information need:
 
-Context:
-{context}
+- Return the original question as a single query.
+
+Return ONLY a valid JSON array of strings.
+
+Examples:
+
+Question:
+Leave, Increment and smoking policy
+
+Output:
+["leave policy", "salary increment policy", "smoking policy"]
+
+Question:
+remote work, break and termination policy
+
+Output:
+["remote work policy", "break policy", "termination policy"]
+
+Question:
+Leave, compensation benefits, and smoking
+
+Output:
+["leave policy", "compensation benefits policy", "smoking policy"]
+
+Question:
+What is the annual leave policy?
+
+Output:
+["What is the annual leave policy?"]
+
+Question:
+What is the employee referral bonus?
+
+Output:
+["What is the employee referral bonus?"]
 
 Question:
 {question}
 
+Output:
+"""
+)
+
+
+# =====================================================
+# ANSWER PROMPT
+# =====================================================
+
+answer_prompt = ChatPromptTemplate.from_template(
+    """
+You are an HR assistant.
+
+Answer ONLY using the provided HR policy context.
+
+Rules:
+
+1. Answer the user's question directly.
+
+2. Only include information that is supported by
+   the provided context.
+
+3. If the question contains multiple topics, answer
+   EACH topic separately.
+
+4. Do not omit relevant bullet points.
+
+5. Do not include unrelated policies.
+
+6. Do not invent or assume information.
+
+7. If one requested topic is found in the context but
+   another requested topic is not found, answer the
+   topic that is supported and explicitly state that
+   the missing topic could not be found.
+
+8. If none of the requested information is present,
+   respond exactly:
+
+"I could not find this information in the HR documents."
+
+Context:
+
+{context}
+
+Question:
+
+{question}
+
 Answer:
-""")
+"""
+)
+
+
+# =====================================================
+# HELPER: CLEAN JSON RESPONSE
+# =====================================================
+
+def parse_decomposition_response(response_text, original_question):
+    text = response_text.strip()
+
+    # Find every JSON-array-looking substring, try the LAST one that parses.
+    # The model's real answer to the actual question is always last,
+    # since the actual question is the last one in the prompt.
+    candidates = re.findall(r"\[[\s\S]*?\]", text)
+
+    for candidate in reversed(candidates):
+        try:
+            result = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(result, list) and all(isinstance(i, str) for i in result):
+            cleaned = [q.strip() for q in result if q.strip()]
+            if cleaned:
+                # dedupe, preserve order
+                seen = set()
+                unique = []
+                for q in cleaned:
+                    n = q.lower().strip()
+                    if n not in seen:
+                        seen.add(n)
+                        unique.append(q)
+                return unique
+
+    print("WARNING: Query decomposition returned invalid JSON.")
+    print(f"Raw response: {response_text}")
+    return [original_question]
+
+
+    # -------------------------------------------------
+    # Validate result
+    # -------------------------------------------------
+
+    if not isinstance(result, list):
+
+        print(
+            "WARNING: Query decomposition did not "
+            "return a list."
+        )
+
+        return [original_question]
+
+
+    cleaned_queries = []
+
+
+    for item in result:
+
+        if not isinstance(item, str):
+
+            continue
+
+        query = item.strip()
+
+        if query:
+
+            cleaned_queries.append(query)
+
+
+    # -------------------------------------------------
+    # Fallback
+    # -------------------------------------------------
+
+    if not cleaned_queries:
+
+        return [original_question]
+
+
+    # -------------------------------------------------
+    # Remove duplicate queries
+    # -------------------------------------------------
+
+    unique_queries = []
+
+    seen = set()
+
+
+    for query in cleaned_queries:
+
+        normalized = query.lower().strip()
+
+        if normalized not in seen:
+
+            seen.add(normalized)
+
+            unique_queries.append(query)
+
+
+    return unique_queries
+
+
+# =====================================================
+# DYNAMIC QUERY DECOMPOSITION
+# =====================================================
+
+def decompose_query(
+    question: str
+) -> list[str]:
+
+    """
+    Dynamically decomposes the user question
+    using the LLM.
+
+    No static policy-topic dictionary is required.
+    """
+
+    print(
+        "\n========== QUERY DECOMPOSITION =========="
+    )
+
+    print(
+        f"Original query: {question}"
+    )
+
+
+    try:
+
+        formatted_prompt = decomposition_prompt.format(
+            question=question
+        )
+
+
+        response = llm.invoke(
+            formatted_prompt
+        )
+
+
+        response_text = response.content
+
+
+        queries = parse_decomposition_response(
+            response_text,
+            question
+        )
+
+
+    except Exception as ex:
+
+        print(
+            "WARNING: Query decomposition failed."
+        )
+
+        print(
+            f"Error: {ex}"
+        )
+
+        # Safe fallback:
+        # search using the original question.
+
+        queries = [question]
+
+
+    print(
+        f"Sub-queries: {queries}"
+    )
+
+    print(
+        "==========================================\n"
+    )
+
+
+    return queries
+
+
+# =====================================================
+# DOCUMENT RETRIEVAL
+# =====================================================
+
+def retrieve_documents(
+    question: str
+):
+
+    queries = decompose_query(
+        question
+    )
+
+
+    all_results = []
+
+
+    # =================================================
+    # SEARCH EACH QUERY
+    # =================================================
+
+    for query in queries:
+
+        print(
+            f"\n--- Retrieval for: {query} ---"
+        )
+
+
+        try:
+
+            results = (
+                vectorstore
+                .similarity_search_with_relevance_scores(
+                    query,
+                    k=TOP_K_PER_QUERY
+                )
+            )
+
+
+        except Exception as ex:
+
+            print(
+                f"Retrieval error for query "
+                f"'{query}': {ex}"
+            )
+
+            continue
+
+
+        # -------------------------------------------------
+        # DEBUG RETRIEVAL RESULTS
+        # -------------------------------------------------
+
+        for i, (doc, score) in enumerate(
+            results
+        ):
+
+            print(
+                f"--- Chunk {i + 1} ---"
+            )
+
+            print(
+                f"Score: {score:.4f}"
+            )
+
+            print(
+                "Source: "
+                f"{doc.metadata.get('source', 'unknown')}"
+            )
+
+            print(
+                "Page: "
+                f"{doc.metadata.get('page', 0)}"
+            )
+
+            print(
+                "Content preview: "
+                f"{doc.page_content[:200]}"
+            )
+
+            print()
+
+
+        # =================================================
+        # SORT RESULTS BY RELEVANCE
+        # =================================================
+
+        results.sort(
+            key=lambda x: x[1],
+            reverse=True
+        )
+
+
+        # =================================================
+        # SELECT BEST RESULTS FOR THIS QUERY
+        # =================================================
+
+        best_results = []
+
+
+        if results:
+
+            best_doc, best_score = results[0]
+
+            print(
+                f"Best score for '{query}': "
+                f"{best_score:.4f}"
+            )
+
+
+            # -------------------------------------------------
+            # BEST RESULT MUST PASS THRESHOLD
+            # -------------------------------------------------
+
+            if best_score >= MIN_RELEVANCE_SCORE:
+
+                best_results.append(
+                    (
+                        best_doc,
+                        best_score,
+                        query
+                    )
+                )
+
+
+                # -------------------------------------------------
+                # ADD ADDITIONAL RESULTS IF CONFIGURED
+                # -------------------------------------------------
+
+                for doc, score in results[1:]:
+
+                    #if score < MIN_RELEVANCE_SCORE:
+                    if len(best_results) >= TOP_RESULTS_PER_QUERY:
+                        continue          # works, though `break` here would be cleaner/fast
+                    if score < MIN_RELEVANCE_SCORE:
+                        continue
+                    best_results.append(
+                        (
+                            doc,
+                            score,
+                            query
+                        )
+                    )
+
+                    if len(best_results) >= TOP_RESULTS_PER_QUERY:
+                        break
+
+
+        print(
+            f"Selected top {len(best_results)} "
+            f"result(s) for query: {query}"
+        )
+
+
+        # =================================================
+        # ADD RESULTS
+        # =================================================
+
+        all_results.extend(
+            best_results
+        )
+
+
+    # =====================================================
+    # NO RESULTS
+    # =====================================================
+
+    if not all_results:
+
+        print(
+            "\nNo documents passed the relevance threshold."
+        )
+
+        return []
+
+
+    # =====================================================
+    # DEDUPLICATE DOCUMENTS
+    # =====================================================
+
+    unique_results = {}
+
+
+    for doc, score, query in all_results:
+
+        # Content is a practical unique key for
+        # the current small HR document.
+
+        key = doc.page_content.strip()
+
+
+        # Keep highest score.
+
+        if (
+            key not in unique_results
+            or score > unique_results[key][1]
+        ):
+
+            unique_results[key] = (
+                doc,
+                score,
+                query
+            )
+
+
+    # =====================================================
+    # SORT BY RELEVANCE
+    # =====================================================
+
+    final_results = sorted(
+        unique_results.values(),
+        key=lambda x: x[1],
+        reverse=True
+    )
+
+
+    # =====================================================
+    # LIMIT FINAL CONTEXT
+    # =====================================================
+
+    final_results = final_results[
+        :MAX_CONTEXT_DOCUMENTS
+    ]
+
+
+    # =====================================================
+    # FINAL RETRIEVAL DEBUGGING
+    # =====================================================
+
+    print(
+        "\n========== FINAL RETRIEVAL =========="
+    )
+
+
+    for doc, score, query in final_results:
+
+        print(
+            f"Score: {score:.4f} | "
+            f"Query: {query}"
+        )
+
+        print(
+            f"Source: "
+            f"{doc.metadata.get('source', 'unknown')}"
+        )
+
+        print(
+            f"Page: "
+            f"{doc.metadata.get('page', 0)}"
+        )
+
+        print(
+            f"Content: "
+            f"{doc.page_content[:250]}"
+        )
+
+        print(
+            "------------------------------------"
+        )
+
+
+    print(
+        "====================================\n"
+    )
+
+
+    return final_results
 
 
 # =====================================================
@@ -211,65 +802,39 @@ Answer:
 # =====================================================
 
 @app.post("/chat")
-def chat(req: ChatRequest):
+def chat(
+    req: ChatRequest
+):
 
     try:
 
-        question = req.message
+        question = req.message.strip()
 
-        # ---------------------------------------------
-        # SEARCH RELEVANT DOCUMENTS WITH SCORES
-        # ---------------------------------------------
 
-        scored_docs = (
-            vectorstore.similarity_search_with_relevance_scores(
-                question,
-                k=3
-            )
+        # =================================================
+        # VALIDATE QUESTION
+        # =================================================
+
+        if not question:
+
+            return {
+                "success": False,
+                "error": "Question cannot be empty."
+            }
+
+
+        # =================================================
+        # RETRIEVE DOCUMENTS
+        # =================================================
+
+        scored_docs = retrieve_documents(
+            question
         )
 
 
-        # ---------------------------------------------
-        # RETRIEVAL DEBUG
-        # ---------------------------------------------
-
-        print("\n========== RETRIEVAL DEBUG ==========")
-
-        if not scored_docs:
-
-            print("No documents retrieved.")
-
-        else:
-
-            for doc, score in scored_docs:
-
-                print(
-                    f"Score: {score:.4f}"
-                )
-
-                print(
-                    f"Source: "
-                    f"{doc.metadata.get('source')}"
-                )
-
-                print(
-                    f"Page: "
-                    f"{doc.metadata.get('page', 0)}"
-                )
-
-                print(
-                    f"Content: "
-                    f"{doc.page_content[:300]}"
-                )
-
-                print("-------------------------------------")
-
-        print("=====================================\n")
-
-
-        # ---------------------------------------------
-        # NO RESULTS
-        # ---------------------------------------------
+        # =================================================
+        # NO RELEVANT DOCUMENTS
+        # =================================================
 
         if not scored_docs:
 
@@ -284,65 +849,84 @@ def chat(req: ChatRequest):
             }
 
 
-        # ---------------------------------------------
+        # =================================================
         # EXTRACT DOCUMENTS
-        # ---------------------------------------------
+        # =================================================
 
         relevant_docs = [
+
             doc
-            for doc, score in scored_docs
+
+            for doc, score, query
+            in scored_docs
+
         ]
 
 
-        # ---------------------------------------------
+        # =================================================
         # BUILD CONTEXT
-        # ---------------------------------------------
+        # =================================================
+
+        context_parts = []
+
+
+        for doc in relevant_docs:
+
+            context_parts.append(
+                doc.page_content
+            )
+
 
         context = "\n\n".join(
-            [
-                doc.page_content
-                for doc in relevant_docs
-            ]
+            context_parts
         )
 
 
-        # ---------------------------------------------
-        # CREATE FINAL PROMPT
-        # ---------------------------------------------
+        # =================================================
+        # CREATE FINAL ANSWER PROMPT
+        # =================================================
 
-        final_prompt = prompt.format(
+        final_prompt = answer_prompt.format(
             context=context,
             question=question
         )
 
 
-        # ---------------------------------------------
-        # ASK OLLAMA
-        # ---------------------------------------------
+        # =================================================
+        # ASK LLM
+        # =================================================
 
         response = llm.invoke(
             final_prompt
         )
 
 
-        # ---------------------------------------------
+        # =================================================
         # BUILD STRUCTURED SOURCES
-        # ---------------------------------------------
+        # =================================================
 
         sources = []
 
-        for doc, score in scored_docs:
+
+        for doc, score, query in scored_docs:
 
             source_file = doc.metadata.get(
                 "source",
                 None
             )
 
+
             if source_file:
 
                 source_file = os.path.basename(
                     source_file
                 )
+
+
+            page = doc.metadata.get(
+                "page",
+                0
+            )
 
 
             sources.append(
@@ -352,39 +936,43 @@ def chat(req: ChatRequest):
                         float(score),
                         4
                     ),
-                    source=source_file
+                    source=source_file,
+                    page=page
                 )
             )
 
 
-        # ---------------------------------------------
+        # =================================================
         # RETURN RESPONSE
-        # ---------------------------------------------
+        # =================================================
 
         return {
+
             "success": True,
+
             "question": question,
+
             "reply": response.content,
+
             "sources": [
-                {
-                    **source.model_dump(),
-                    "page": doc.metadata.get(
-                        "page",
-                        0
-                    )
-                }
-                for source, (doc, score)
-                in zip(
-                    sources,
-                    scored_docs
-                )
+                source.model_dump()
+                for source in sources
             ]
+
         }
 
 
     except Exception as ex:
 
+        print(
+            f"CHAT ERROR: {ex}"
+        )
+
+
         return {
+
             "success": False,
+
             "error": str(ex)
+
         }
