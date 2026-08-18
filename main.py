@@ -1,4 +1,3 @@
-from urllib import response
 from fastapi import FastAPI
 from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,6 +13,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.documents import Document
 
 from typing import Optional
+import asyncio
 import os
 import re
 import json
@@ -37,6 +37,12 @@ MAX_CONTEXT_DOCUMENTS = 6
 # =====================================================
 # RESPONSE MODELS
 # =====================================================
+
+class DocumentInfo(BaseModel):
+    filename: str
+    path: str
+    size_kb: float
+    page_count: int
 
 class PolicyResult(BaseModel):
     content: str
@@ -68,18 +74,15 @@ app.add_middleware(
 # =====================================================
 # LOAD DOCUMENTS
 # =====================================================
-
 print("Loading HR documents...")
 
 all_docs = []
-
 
 if not os.path.exists(DATA_FOLDER):
 
     raise FileNotFoundError(
         f"Data folder not found: {DATA_FOLDER}"
     )
-
 
 for file in os.listdir(DATA_FOLDER):
 
@@ -100,10 +103,44 @@ for file in os.listdir(DATA_FOLDER):
 
         all_docs.extend(documents)
 
-
 print(
     f"Total documents loaded: {len(all_docs)}"
 )
+# print("Loading HR documents...")
+
+# all_docs = []
+
+
+# if not os.path.exists(DATA_FOLDER):
+
+#     raise FileNotFoundError(
+#         f"Data folder not found: {DATA_FOLDER}"
+#     )
+
+
+# for file in os.listdir(DATA_FOLDER):
+
+#     if file.lower().endswith(".pdf"):
+
+#         print(f"Reading: {file}")
+
+#         file_path = os.path.join(
+#             DATA_FOLDER,
+#             file
+#         )
+
+#         loader = PyPDFLoader(
+#             file_path
+#         )
+
+#         documents = loader.load()
+
+#         all_docs.extend(documents)
+
+
+# print(
+#     f"Total documents loaded: {len(all_docs)}"
+# )
 
 
 # =====================================================
@@ -398,73 +435,11 @@ def parse_decomposition_response(response_text, original_question):
     return [original_question]
 
 
-    # -------------------------------------------------
-    # Validate result
-    # -------------------------------------------------
-
-    if not isinstance(result, list):
-
-        print(
-            "WARNING: Query decomposition did not "
-            "return a list."
-        )
-
-        return [original_question]
-
-
-    cleaned_queries = []
-
-
-    for item in result:
-
-        if not isinstance(item, str):
-
-            continue
-
-        query = item.strip()
-
-        if query:
-
-            cleaned_queries.append(query)
-
-
-    # -------------------------------------------------
-    # Fallback
-    # -------------------------------------------------
-
-    if not cleaned_queries:
-
-        return [original_question]
-
-
-    # -------------------------------------------------
-    # Remove duplicate queries
-    # -------------------------------------------------
-
-    unique_queries = []
-
-    seen = set()
-
-
-    for query in cleaned_queries:
-
-        normalized = query.lower().strip()
-
-        if normalized not in seen:
-
-            seen.add(normalized)
-
-            unique_queries.append(query)
-
-
-    return unique_queries
-
-
 # =====================================================
 # DYNAMIC QUERY DECOMPOSITION
 # =====================================================
 
-def decompose_query(
+async def decompose_query(
     question: str
 ) -> list[str]:
 
@@ -491,7 +466,8 @@ def decompose_query(
         )
 
 
-        response = llm.invoke(
+        response =  await asyncio.to_thread(
+            llm.invoke,
             formatted_prompt
         )
 
@@ -537,11 +513,11 @@ def decompose_query(
 # DOCUMENT RETRIEVAL
 # =====================================================
 
-def retrieve_documents(
+async def retrieve_documents(
     question: str
 ):
 
-    queries = decompose_query(
+    queries = await decompose_query(
         question
     )
 
@@ -562,12 +538,10 @@ def retrieve_documents(
 
         try:
 
-            results = (
-                vectorstore
-                .similarity_search_with_relevance_scores(
+            results = await asyncio.to_thread(
+                vectorstore.similarity_search_with_relevance_scores,
                     query,
                     k=TOP_K_PER_QUERY
-                )
             )
 
 
@@ -665,7 +639,7 @@ def retrieve_documents(
 
                     #if score < MIN_RELEVANCE_SCORE:
                     if len(best_results) >= TOP_RESULTS_PER_QUERY:
-                        continue          # works, though `break` here would be cleaner/fast
+                        break          # works, though `break` here would be cleaner/fast
                     if score < MIN_RELEVANCE_SCORE:
                         continue
                     best_results.append(
@@ -676,8 +650,8 @@ def retrieve_documents(
                         )
                     )
 
-                    if len(best_results) >= TOP_RESULTS_PER_QUERY:
-                        break
+                    # if len(best_results) >= TOP_RESULTS_PER_QUERY:
+                    #     break
 
 
         print(
@@ -806,7 +780,7 @@ def retrieve_documents(
 # =====================================================
 
 @app.post("/chat")
-def chat(
+async def chat(
     req: ChatRequest
 ):
 
@@ -831,7 +805,7 @@ def chat(
         # RETRIEVE DOCUMENTS
         # =================================================
 
-        scored_docs = retrieve_documents(
+        scored_docs = await retrieve_documents(
             question
         )
 
@@ -900,7 +874,8 @@ def chat(
         # ASK LLM
         # =================================================
 
-        response = llm.invoke(
+        response = await asyncio.to_thread(
+            llm.invoke,
             final_prompt
         )
         reply_text = response.content.strip()
