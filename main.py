@@ -1,3 +1,4 @@
+from urllib import response
 from fastapi import FastAPI
 from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
@@ -313,9 +314,9 @@ Output:
 # =====================================================
 # ANSWER PROMPT
 # =====================================================
+NOT_FOUND_MESSAGE = "I could not find this information in the HR documents."
 
-answer_prompt = ChatPromptTemplate.from_template(
-    """
+_answer_prompt_text = """
 You are an HR assistant.
 
 Answer ONLY using the provided HR policy context.
@@ -344,7 +345,7 @@ Rules:
 8. If none of the requested information is present,
    respond exactly:
 
-"I could not find this information in the HR documents."
+"{NOT_FOUND_MESSAGE}"
 
 Context:
 
@@ -356,6 +357,9 @@ Question:
 
 Answer:
 """
+
+answer_prompt = ChatPromptTemplate.from_template(
+    _answer_prompt_text.replace("{NOT_FOUND_MESSAGE}", NOT_FOUND_MESSAGE)
 )
 
 
@@ -899,47 +903,29 @@ def chat(
         response = llm.invoke(
             final_prompt
         )
-
+        reply_text = response.content.strip()
 
         # =================================================
         # BUILD STRUCTURED SOURCES
         # =================================================
 
-        sources = []
-
-
-        for doc, score, query in scored_docs:
-
-            source_file = doc.metadata.get(
-                "source",
-                None
-            )
-
-
-            if source_file:
-
-                source_file = os.path.basename(
-                    source_file
+        if reply_text == NOT_FOUND_MESSAGE:
+            sources = []
+        else:
+            sources = []
+            for doc, score, query in scored_docs:
+                source_file = doc.metadata.get("source", None)
+                if source_file:
+                    source_file = os.path.basename(source_file)
+                page = doc.metadata.get("page", 0)
+                sources.append(
+                    PolicyResult(
+                        content=doc.page_content,
+                        score=round(float(score), 4),
+                        source=source_file,
+                        page=page,
+                    )
                 )
-
-
-            page = doc.metadata.get(
-                "page",
-                0
-            )
-
-
-            sources.append(
-                PolicyResult(
-                    content=doc.page_content,
-                    score=round(
-                        float(score),
-                        4
-                    ),
-                    source=source_file,
-                    page=page
-                )
-            )
 
 
         # =================================================
@@ -952,7 +938,7 @@ def chat(
 
             "question": question,
 
-            "reply": response.content,
+            "reply": reply_text,
 
             "sources": [
                 source.model_dump()
