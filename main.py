@@ -11,7 +11,7 @@ from langchain_ollama import OllamaEmbeddings
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.documents import Document
-
+from collections import OrderedDict
 from typing import Optional
 import asyncio
 import os
@@ -30,7 +30,7 @@ LLM_MODEL = "llama3.1:8b"
 
 TOP_K_PER_QUERY = 5
 MIN_RELEVANCE_SCORE = 0.20
-TOP_RESULTS_PER_QUERY = 1
+TOP_RESULTS_PER_QUERY = 2
 MAX_CONTEXT_DOCUMENTS = 6
 
 
@@ -106,41 +106,6 @@ for file in os.listdir(DATA_FOLDER):
 print(
     f"Total documents loaded: {len(all_docs)}"
 )
-# print("Loading HR documents...")
-
-# all_docs = []
-
-
-# if not os.path.exists(DATA_FOLDER):
-
-#     raise FileNotFoundError(
-#         f"Data folder not found: {DATA_FOLDER}"
-#     )
-
-
-# for file in os.listdir(DATA_FOLDER):
-
-#     if file.lower().endswith(".pdf"):
-
-#         print(f"Reading: {file}")
-
-#         file_path = os.path.join(
-#             DATA_FOLDER,
-#             file
-#         )
-
-#         loader = PyPDFLoader(
-#             file_path
-#         )
-
-#         documents = loader.load()
-
-#         all_docs.extend(documents)
-
-
-# print(
-#     f"Total documents loaded: {len(all_docs)}"
-# )
 
 
 # =====================================================
@@ -168,6 +133,7 @@ for page_doc in all_docs:
         if not part:
             continue
 
+
         # -------------------------------------------------
         # Remove disclaimer
         # -------------------------------------------------
@@ -181,10 +147,29 @@ for page_doc in all_docs:
         if not part:
             continue
 
+ # -------------------------------------------------
+        # Extract section header
+        # -------------------------------------------------
+
+        lines = part.splitlines()
+
+        section_header = (
+            lines[0].strip()
+            if lines
+            else "Unknown"
+        )
+
+        # -------------------------------------------------
+        # Add section metadata
+        # -------------------------------------------------
+
+        metadata = dict(page_doc.metadata)
+
+        metadata["section"] = section_header
         docs.append(
             Document(
                 page_content=part,
-                metadata=page_doc.metadata
+                metadata=metadata
             )
         )
 
@@ -204,7 +189,7 @@ final_docs = []
 
 for d in docs:
 
-    if len(d.page_content) > 600:
+    if len(d.page_content) > 500:
 
         chunks = long_splitter.split_documents(
             [d]
@@ -224,6 +209,27 @@ print(
     f"Total chunks created: {len(docs)}"
 )
 
+# =====================================================
+# DEBUG CHUNK METADATA
+# =====================================================
+
+for i, doc in enumerate(docs[:10]):
+
+    print(
+        f"\nChunk {i + 1}"
+    )
+
+    print(
+        f"Section: {doc.metadata.get('section', 'Unknown')}"
+    )
+
+    print(
+        f"Page: {doc.metadata.get('page', 0)}"
+    )
+
+    print(
+        f"Content: {doc.page_content[:200]}"
+    )
 
 # =====================================================
 # OLLAMA EMBEDDINGS
@@ -355,34 +361,25 @@ NOT_FOUND_MESSAGE = "I could not find this information in the HR documents."
 
 _answer_prompt_text = """
 You are an HR assistant.
-
-Answer ONLY using the provided HR policy context.
+The context below is organized into topic blocks, each starting with
+"### Topic: <topic>". Each block contains ONLY the retrieved content
+relevant to that topic.
 
 Rules:
 
-1. Answer the user's question directly.
-
-2. Only include information that is supported by
-   the provided context.
-
-3. If the question contains multiple topics, answer
-   EACH topic separately.
-
-4. Do not omit relevant bullet points.
-
-5. Do not include unrelated policies.
-
-6. Do not invent or assume information.
-
-7. If one requested topic is found in the context but
-   another requested topic is not found, answer the
-   topic that is supported and explicitly state that
-   the missing topic could not be found.
-
-8. If none of the requested information is present,
-   respond exactly:
+1. Answer each topic block using ONLY the content inside that block.
+2. Do not require the content to explicitly use the topic's exact
+   wording — bullet points inside a broader section (e.g. a bonus
+   mentioned inside "Compensation & Benefits") still count as an
+   answer for that topic.
+3. If a topic block has no content, or the content does not actually
+   address it, respond for that topic with:
 
 "{NOT_FOUND_MESSAGE}"
+
+4. Do not include information from other topic blocks.
+5. Do not omit relevant bullet points.
+6. Do not invent or assume information.
 
 Context:
 
@@ -842,23 +839,28 @@ async def chat(
 
 
         # =================================================
-        # BUILD CONTEXT
+        # BUILD CONTEXT — grouped by sub-query
         # =================================================
+
+        grouped = OrderedDict()
+
+        for doc, score, query in scored_docs:
+            grouped.setdefault(query, []).append(doc)
 
         context_parts = []
 
+        for query, docs_for_query in grouped.items():
 
-        for doc in relevant_docs:
-
-            context_parts.append(
-                doc.page_content
+            block = (
+                f"### Topic: {query}\n\n"
+                + "\n\n".join(
+                    doc.page_content
+                    for doc in docs_for_query
+                )
             )
 
-
-        context = "\n\n".join(
-            context_parts
-        )
-
+            context_parts.append(block)
+            context = "\n\n---\n\n".join(context_parts)
 
         # =================================================
         # CREATE FINAL ANSWER PROMPT
@@ -868,6 +870,7 @@ async def chat(
             context=context,
             question=question
         )
+
 
 
         # =================================================
@@ -880,9 +883,11 @@ async def chat(
         )
         reply_text = response.content.strip()
 
+
         # =================================================
         # BUILD STRUCTURED SOURCES
         # =================================================
+
 
         if reply_text == NOT_FOUND_MESSAGE:
             sources = []
