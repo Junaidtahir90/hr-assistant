@@ -1,4 +1,7 @@
 export interface ChatSource {
+ content: string;
+  score: number;
+  source: string;
   page: number;
 }
 

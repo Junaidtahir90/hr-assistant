@@ -17,23 +17,21 @@ import asyncio
 import os
 import re
 import json
-
+from config import settings
 
 # =====================================================
 # CONFIGURATION
 # =====================================================
 
-DATA_FOLDER = "data"
-
-EMBEDDING_MODEL = "nomic-embed-text"
-LLM_MODEL = "llama3.1:8b"
-
-TOP_K_PER_QUERY = 5
-MIN_RELEVANCE_SCORE = 0.20
-TOP_RESULTS_PER_QUERY = 2
-MAX_CONTEXT_DOCUMENTS = 6
-
-
+DATA_FOLDER = settings.data_folder
+OLLAMA_MODEL = settings.ollama_model
+EMBEDDING_MODEL = settings.embedding_model
+CHUNK_SIZE = settings.chunk_size
+CHUNK_OVERLAP = settings.chunk_overlap
+RETRIEVER_K = settings.retriever_k
+SCORE_THRESHOLD = settings.score_threshold
+TOP_RESULTS_PER_QUERY=settings.top_results_per_query
+MAX_CONTEXT_DOCUMENTS = settings.max_context_documents      
 # =====================================================
 # RESPONSE MODELS
 # =====================================================
@@ -179,8 +177,8 @@ for page_doc in all_docs:
 # =====================================================
 
 long_splitter = RecursiveCharacterTextSplitter(
-    chunk_size=500,
-    chunk_overlap=50
+    chunk_size=CHUNK_SIZE,
+    chunk_overlap=CHUNK_OVERLAP
 )
 
 
@@ -270,12 +268,12 @@ print("FAISS index ready!")
 # =====================================================
 
 print(
-    f"Loading LLM: {LLM_MODEL}"
+    f"Loading LLM: {OLLAMA_MODEL}"
 )
 
 
 llm = ChatOllama(
-    model=LLM_MODEL,
+    model=OLLAMA_MODEL,
     temperature=0,
     num_predict=256,
     num_ctx=2048,
@@ -538,7 +536,7 @@ async def retrieve_documents(
             results = await asyncio.to_thread(
                 vectorstore.similarity_search_with_relevance_scores,
                     query,
-                    k=TOP_K_PER_QUERY
+                    k=RETRIEVER_K
             )
 
 
@@ -617,7 +615,7 @@ async def retrieve_documents(
             # BEST RESULT MUST PASS THRESHOLD
             # -------------------------------------------------
 
-            if best_score >= MIN_RELEVANCE_SCORE:
+            if best_score >= SCORE_THRESHOLD:
 
                 best_results.append(
                     (
@@ -637,7 +635,7 @@ async def retrieve_documents(
                     #if score < MIN_RELEVANCE_SCORE:
                     if len(best_results) >= TOP_RESULTS_PER_QUERY:
                         break          # works, though `break` here would be cleaner/fast
-                    if score < MIN_RELEVANCE_SCORE:
+                    if score < SCORE_THRESHOLD:
                         continue
                     best_results.append(
                         (
